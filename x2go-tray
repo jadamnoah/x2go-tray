@@ -1,0 +1,862 @@
+#!/usr/bin/env python3
+"""x2go-tray: system tray monitor for X2Go sessions on an X2Go server.
+
+Shows a tray icon on the physical desktop that indicates whether any X2Go
+sessions exist and how many. The menu lists each session with its user, state
+(running / suspended), desktop type, display, start time and uptime, client
+address, and resource usage (CPU %, memory, process count).
+
+Read-only by default. An optional "Terminate session" entry is offered only for
+the current user's own sessions, and only after a confirmation dialog.
+
+Does not use the X2Go session database (which needs the setgid x2gouser
+wrapper); sessions are discovered from the running x2goagent / x2goruncommand
+processes and the per-session directories under /tmp/.x2go-<user>/.
+"""
+
+import fcntl
+import glob
+import os
+import pwd
+import re
+import signal
+import sys
+import time
+from datetime import datetime
+
+APP_ID = "x2go-tray"
+APP_NAME = "X2Go Session Tray"
+VERSION = "1.0.0"
+
+REFRESH_SECONDS = float(os.environ.get("X2GO_TRAY_REFRESH", "3"))
+# Offer "Terminate session" for the current user's own sessions (with confirmation).
+ALLOW_TERMINATE = os.environ.get("X2GO_TRAY_ALLOW_TERMINATE", "1") != "0"
+
+ICON_NAMES = {
+    "idle": "x2go-tray-idle",
+    "running": "x2go-tray-running",
+    "suspended": "x2go-tray-suspended",
+}
+
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+ME = pwd.getpwuid(os.getuid()).pw_name
+
+# Session id, e.g. alice-50-1798558351_stDXFCE_dp32
+SID_RE = re.compile(r"^(?P<user>.+)-(?P<display>\d+)-(?P<ts>\d+)_st(?P<kind>[A-Za-z])(?P<cmd>.*?)_dp(?P<depth>\d+)$")
+AGENT_NAMES = ("x2goagent", "nxagent")
+
+KIND_NAMES = {
+    "D": "desktop",
+    "R": "rootless",
+    "S": "shadow",
+    "P": "published applications",
+    "A": "application",
+}
+
+
+def log(msg):
+    print(f"{APP_ID}: {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# /proc helpers
+# --------------------------------------------------------------------------
+
+def _read(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def read_cmdline(pid):
+    data = _read(f"/proc/{pid}/cmdline")
+    if not data:
+        return []
+    return [a.decode("utf-8", "replace") for a in data.rstrip(b"\0").split(b"\0")]
+
+
+def read_stat(pid):
+    """Return dict with ppid, pgrp, utime+stime ticks, starttime, comm; or None."""
+    data = _read(f"/proc/{pid}/stat")
+    if not data:
+        return None
+    text = data.decode("utf-8", "replace")
+    l = text.find("(")
+    r = text.rfind(")")
+    if l < 0 or r < 0:
+        return None
+    comm = text[l + 1:r]
+    f = text[r + 2:].split()
+    try:
+        return {
+            "comm": comm,
+            "state": f[0],
+            "ppid": int(f[1]),
+            "pgrp": int(f[2]),
+            "ticks": int(f[11]) + int(f[12]),
+            "starttime": int(f[19]),
+        }
+    except (IndexError, ValueError):
+        return None
+
+
+def proc_uid(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None
+
+
+def uid_name(uid):
+    if uid is None:
+        return "?"
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def read_rss(pid):
+    data = _read(f"/proc/{pid}/statm")
+    if not data:
+        return None
+    try:
+        return int(data.split()[1]) * PAGE_SIZE
+    except (IndexError, ValueError):
+        return None
+
+
+def read_pss(pid):
+    data = _read(f"/proc/{pid}/smaps_rollup")
+    if not data:
+        return None
+    for line in data.splitlines():
+        if line.startswith(b"Pss:"):
+            try:
+                return int(line.split()[1]) * 1024
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def read_environ_vars(pid, names):
+    """Read selected variables from a process environment (only works for own processes)."""
+    data = _read(f"/proc/{pid}/environ")
+    if not data:
+        return None
+    out = {}
+    for item in data.split(b"\0"):
+        if b"=" not in item:
+            continue
+        k, v = item.split(b"=", 1)
+        k = k.decode("utf-8", "replace")
+        if k in names:
+            out[k] = v.decode("utf-8", "replace")
+    return out
+
+
+def all_pids():
+    pids = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            pids.append(int(name))
+    return pids
+
+
+def boot_time():
+    data = _read("/proc/stat") or b""
+    for line in data.splitlines():
+        if line.startswith(b"btime "):
+            return int(line.split()[1])
+    return None
+
+
+# --------------------------------------------------------------------------
+# Session discovery
+# --------------------------------------------------------------------------
+
+def parse_sid(sid):
+    m = SID_RE.match(sid)
+    if not m:
+        return None
+    return m.groupdict()
+
+
+def desktop_label(info, command=None):
+    if info is None:
+        return command or "unknown"
+    kind = KIND_NAMES.get(info["kind"].upper(), info["kind"])
+    name = info["cmd"] or ""
+    if info["kind"].upper() == "D":
+        pretty = {"XFCE": "XFCE", "KDE": "KDE", "GNOME": "GNOME", "MATE": "MATE",
+                  "LXDE": "LXDE", "LXQT": "LXQt", "UNITY": "Unity"}.get(name.upper(), name)
+        return f"{pretty} desktop".strip() if pretty else "desktop"
+    if command:
+        return f"{command} ({kind})"
+    return f"{name} ({kind})" if name else kind
+
+
+def find_session_dirs():
+    """Map session id -> directory for session dirs visible to this user."""
+    dirs = {}
+    for base in glob.glob("/tmp/.x2go-*"):
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for e in entries:
+            if e.startswith("C-"):
+                dirs[e[2:]] = os.path.join(base, e)
+    home_x2go = os.path.expanduser("~/.x2go")
+    try:
+        for e in os.listdir(home_x2go):
+            if e.startswith("C-") and e[2:] not in dirs:
+                p = os.path.join(home_x2go, e)
+                if os.path.isdir(p):
+                    dirs[e[2:]] = p
+    except OSError:
+        pass
+    return dirs
+
+
+def read_state(sdir):
+    if not sdir:
+        return None
+    data = _read(os.path.join(sdir, "state"))
+    if data is None:
+        # Fall back to the session log if the state file is unreadable.
+        logdata = _read(os.path.join(sdir, "session.log"))
+        if logdata is None:
+            return None
+        last = None
+        for line in logdata.decode("utf-8", "replace").splitlines():
+            if "Session suspended" in line or "Suspending session" in line:
+                last = "suspended"
+            elif "Session resumed" in line or "Resuming session" in line or "Session started" in line:
+                last = "running"
+            elif "Session terminated" in line or "Terminating session" in line:
+                last = "terminating"
+        return last
+    s = data.decode("utf-8", "replace").strip().lower()
+    return s or None
+
+
+class Session:
+    def __init__(self, sid):
+        self.sid = sid
+        self.info = parse_sid(sid)
+        self.user = self.info["user"] if self.info else None
+        self.display = self.info["display"] if self.info else None
+        self.start_ts = int(self.info["ts"]) if self.info else None
+        self.agent_pid = None
+        self.cmd_pid = None
+        self.command = None
+        self.state = None
+        self.client = None
+        self.client_note = None
+        self.pids = set()
+        self.cpu = None          # percent of one core
+        self.rss = None
+        self.pss = None
+        self.nproc = 0
+        self.partial = False     # some process info unreadable
+        self.owner_uid = None
+
+    @property
+    def own(self):
+        return self.owner_uid == os.getuid() if self.owner_uid is not None else (self.user == ME)
+
+
+class Monitor:
+    def __init__(self):
+        self.prev = {}        # (pid, starttime) -> ticks
+        self.prev_time = None
+        self.pss_cache = {}   # sid -> (monotonic time, pss or None)
+        self.pss_interval = max(15.0, REFRESH_SECONDS)
+        self.btime = boot_time()
+
+    def scan(self):
+        now = time.monotonic()
+        procs = {}
+        children = {}
+        agents = {}   # sid -> pid
+        cmds = {}     # sid -> (pid, command)
+        for pid in all_pids():
+            st = read_stat(pid)
+            if st is None:
+                continue
+            procs[pid] = st
+            children.setdefault(st["ppid"], []).append(pid)
+            comm = st["comm"]
+            if comm in AGENT_NAMES or comm == "x2goruncommand" or comm == "bash":
+                args = read_cmdline(pid)
+                if not args:
+                    continue
+                base0 = os.path.basename(args[0])
+                if base0 in AGENT_NAMES or comm in AGENT_NAMES:
+                    sid = None
+                    for i, a in enumerate(args):
+                        if a == "-name" and i + 1 < len(args) and args[i + 1].startswith("X2GO-"):
+                            sid = args[i + 1][5:]
+                    disp = None
+                    for a in args[1:]:
+                        if re.fullmatch(r":\d+(\.\d+)?", a):
+                            disp = a[1:].split(".")[0]
+                    if sid is None and disp is not None and base0 in AGENT_NAMES:
+                        sid = f"?-display-{disp}"
+                    if sid:
+                        agents[sid] = (pid, disp)
+                if "x2goruncommand" in " ".join(args[:2]) or base0 == "x2goruncommand":
+                    # /bin/bash /usr/bin/x2goruncommand <display> <agentpid> <sid> <port> <command> <sound> <type>
+                    try:
+                        i = next(j for j, a in enumerate(args) if os.path.basename(a) == "x2goruncommand")
+                        rest = args[i + 1:]
+                        if len(rest) >= 3:
+                            sid = rest[2]
+                            cmds[sid] = (pid, rest[4] if len(rest) > 4 else None, rest[0])
+                    except StopIteration:
+                        pass
+
+        sdirs = find_session_dirs()
+        sids = set(agents) | set(cmds)
+        # Session dirs whose processes we could not identify by name are ignored
+        # unless a matching agent/command exists (stale dirs can linger).
+        sessions = []
+        claimed = {}
+        for sid in sorted(sids):
+            s = Session(sid)
+            if sid in agents:
+                s.agent_pid, disp = agents[sid]
+                if not s.display and disp:
+                    s.display = disp
+            if sid in cmds:
+                s.cmd_pid, s.command, disp = cmds[sid]
+                if not s.display and disp:
+                    s.display = disp
+            owner_pid = s.agent_pid or s.cmd_pid
+            s.owner_uid = proc_uid(owner_pid)
+            if s.user is None or s.user.startswith("?"):
+                s.user = uid_name(s.owner_uid)
+            if s.start_ts is None and owner_pid in procs and self.btime:
+                s.start_ts = int(self.btime + procs[owner_pid]["starttime"] / CLK_TCK)
+            sdir = sdirs.get(sid)
+            s.state = read_state(sdir)
+
+            # Processes: descendants of the agent and of the session leader.
+            pids = set()
+            stack = [p for p in (s.agent_pid, s.cmd_pid) if p]
+            while stack:
+                p = stack.pop()
+                if p in pids:
+                    continue
+                pids.add(p)
+                stack.extend(children.get(p, []))
+            claimed[sid] = pids
+            sessions.append(s)
+
+        # Also attribute processes by X2GO_SESSION where the environment is readable
+        # (own processes only), catching anything reparented away from the tree.
+        by_sid = {s.sid: s for s in sessions}
+        if sessions:
+            taken = set().union(*claimed.values()) if claimed else set()
+            live_sids = set(by_sid)
+            for sid in list(self.pss_cache):
+                if sid not in live_sids:
+                    del self.pss_cache[sid]
+            for pid, st in procs.items():
+                if pid in taken:
+                    continue
+                if proc_uid(pid) != os.getuid():
+                    continue
+                env = read_environ_vars(pid, {"X2GO_SESSION"})
+                if env and env.get("X2GO_SESSION") in by_sid:
+                    claimed[env["X2GO_SESSION"]].add(pid)
+
+        dt = (now - self.prev_time) if self.prev_time is not None else None
+        new_prev = {}
+        for s in sessions:
+            pids = claimed[s.sid]
+            s.pids = pids
+            s.nproc = len(pids)
+            rss = 0
+            rss_ok = True
+            cached = self.pss_cache.get(s.sid)
+            refresh_pss = cached is None or (now - cached[0]) >= self.pss_interval
+            pss = 0
+            pss_ok = True
+            delta = 0
+            delta_ok = dt is not None and dt > 0
+            for p in pids:
+                st = procs.get(p) or read_stat(p)
+                if st is None:
+                    continue
+                key = (p, st["starttime"])
+                new_prev[key] = st["ticks"]
+                if delta_ok:
+                    if key in self.prev:
+                        delta += max(0, st["ticks"] - self.prev[key])
+                    # new processes since last sample: ignore their startup burst
+                r = read_rss(p)
+                if r is None:
+                    rss_ok = False
+                else:
+                    rss += r
+                if refresh_pss:
+                    q = read_pss(p)
+                    if q is None:
+                        pss_ok = False
+                    else:
+                        pss += q
+            s.rss = rss if rss_ok else None
+            if refresh_pss:
+                s.pss = pss if pss_ok else None
+                self.pss_cache[s.sid] = (now, s.pss)
+            else:
+                s.pss = cached[1]
+            s.partial = not rss_ok
+            if delta_ok:
+                s.cpu = 100.0 * delta / CLK_TCK / dt
+
+            # Client address from SSH_CLIENT in the session's environment (own sessions).
+            for p in (s.cmd_pid, s.agent_pid):
+                if not p:
+                    continue
+                env = read_environ_vars(p, {"SSH_CLIENT", "SSH_CONNECTION"})
+                if env:
+                    val = env.get("SSH_CLIENT") or env.get("SSH_CONNECTION")
+                    if val:
+                        s.client = val.split()[0]
+                        break
+            if s.client is None:
+                s.client_note = "unavailable" if not s.own else "unknown"
+        self.prev = new_prev
+        self.prev_time = now
+        sessions.sort(key=lambda s: (s.user or "", int(s.display) if s.display and s.display.isdigit() else 0))
+        return sessions
+
+
+# --------------------------------------------------------------------------
+# Formatting
+# --------------------------------------------------------------------------
+
+def fmt_bytes(n):
+    if n is None:
+        return "unavailable"
+    for unit, div in (("GB", 2**30), ("MB", 2**20), ("KB", 2**10)):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+    return f"{n} B"
+
+
+def fmt_duration(sec):
+    sec = int(max(0, sec))
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def fmt_start(ts):
+    if not ts:
+        return "unknown"
+    dt = datetime.fromtimestamp(ts)
+    if dt.date() == datetime.now().date():
+        return dt.strftime("%H:%M:%S")
+    return dt.strftime("%b %d %H:%M")
+
+
+def state_label(s):
+    if s.state is None:
+        return "state unavailable"
+    return s.state
+
+
+def overall_icon(sessions):
+    if not sessions:
+        return "idle"
+    if any(s.state == "running" for s in sessions):
+        return "running"
+    if all(s.state == "suspended" for s in sessions):
+        return "suspended"
+    return "running"
+
+
+def summary_text(sessions):
+    n = len(sessions)
+    if n == 0:
+        return "No X2Go sessions"
+    run = sum(1 for s in sessions if s.state == "running")
+    susp = sum(1 for s in sessions if s.state == "suspended")
+    parts = []
+    if run:
+        parts.append(f"{run} running")
+    if susp:
+        parts.append(f"{susp} suspended")
+    other = n - run - susp
+    if other:
+        parts.append(f"{other} other")
+    return f"{n} X2Go session{'s' if n != 1 else ''} ({', '.join(parts)})"
+
+
+def session_title(s):
+    return f"{s.user}  :{s.display}  {state_label(s)}"
+
+
+def session_details(s):
+    lines = []
+    lines.append(f"Type: {desktop_label(s.info, s.command)}")
+    up = fmt_duration(time.time() - s.start_ts) if s.start_ts else "unknown"
+    lines.append(f"Started: {fmt_start(s.start_ts)}  (up {up})")
+    lines.append(f"Client: {s.client or s.client_note or 'unknown'}")
+    cpu = f"{s.cpu:.1f}%" if s.cpu is not None else "measuring…"
+    mem = fmt_bytes(s.rss)
+    if s.pss is not None:
+        mem += f" RSS ({fmt_bytes(s.pss)} PSS)"
+    elif s.rss is not None:
+        mem += " RSS"
+    lines.append(f"CPU: {cpu}   Memory: {mem}")
+    lines.append(f"Processes: {s.nproc}")
+    return lines
+
+
+def print_status(sample_seconds=1.0):
+    mon = Monitor()
+    mon.scan()
+    time.sleep(sample_seconds)
+    sessions = mon.scan()
+    print(summary_text(sessions))
+    for s in sessions:
+        print("  " + session_title(s) + f"   [{s.sid}]")
+        for line in session_details(s):
+            print("      " + line)
+    print("icon:", overall_icon(sessions))
+
+
+# --------------------------------------------------------------------------
+# Terminate (own sessions only, after confirmation)
+# --------------------------------------------------------------------------
+
+def terminate_own_session(s):
+    """Terminate one of the current user's own sessions.
+
+    Mirrors x2goterminate-session: SIGTERM the session leader's process group,
+    then the x2goagent. Done directly because x2goterminate-session looks the
+    agent up in the X2Go session database, which needs the setgid wrapper.
+    Returns (ok, message).
+    """
+    uid = os.getuid()
+    if not s.own:
+        return False, "Only your own sessions can be terminated."
+    sid = s.sid
+    # Re-verify the PIDs still belong to this session and this user.
+    targets = []
+    if s.cmd_pid:
+        args = read_cmdline(s.cmd_pid)
+        st = read_stat(s.cmd_pid)
+        if args and st and sid in args and proc_uid(s.cmd_pid) == uid:
+            targets.append(("cmd", s.cmd_pid, st["pgrp"]))
+    if s.agent_pid:
+        args = read_cmdline(s.agent_pid)
+        if args and f"X2GO-{sid}" in args and proc_uid(s.agent_pid) == uid:
+            targets.append(("agent", s.agent_pid, None))
+    if not targets:
+        return False, "The session's processes could not be verified; nothing was done."
+    errors = []
+    for kind, pid, pgrp in targets:
+        try:
+            if kind == "cmd" and pgrp == pid:
+                os.killpg(pgrp, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            errors.append(f"{kind} pid {pid}: {exc}")
+    if errors:
+        return False, "; ".join(errors)
+    log(f"terminated own session {sid}")
+    return True, "Termination signal sent."
+
+
+# --------------------------------------------------------------------------
+# Icons
+# --------------------------------------------------------------------------
+
+def icon_theme_dir():
+    here = os.path.dirname(os.path.realpath(__file__))
+    data_home = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    for d in (
+        os.path.join(data_home, APP_ID, "icons"),
+        os.path.join(here, "icons"),
+        os.path.join(here, "..", "share", APP_ID, "icons"),
+        os.path.join(data_home, "icons", "hicolor", "scalable", "apps"),
+    ):
+        if os.path.exists(os.path.join(d, ICON_NAMES["idle"] + ".svg")):
+            return os.path.abspath(d)
+    return None
+
+
+# --------------------------------------------------------------------------
+# Single instance
+# --------------------------------------------------------------------------
+
+def acquire_lock():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/{APP_ID}-{os.getuid()}"
+    try:
+        os.makedirs(runtime, exist_ok=True)
+    except OSError:
+        runtime = "/tmp"
+    path = os.path.join(runtime, f"{APP_ID}.lock")
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+# --------------------------------------------------------------------------
+# GTK / AppIndicator UI
+# --------------------------------------------------------------------------
+
+def run_gtk():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+
+    GLib.set_prgname(APP_ID)
+
+    indicator_mod = None
+    indicator_kind = None
+    for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+        try:
+            gi.require_version(ns, "0.1")
+            indicator_mod = getattr(__import__("gi.repository", fromlist=[ns]), ns)
+            indicator_kind = ns
+            break
+        except (ValueError, ImportError, AttributeError):
+            indicator_mod = None
+
+    mon = Monitor()
+    theme_dir = icon_theme_dir()
+
+    class View:
+        def __init__(self):
+            self.menu = Gtk.Menu()
+            self.indicator = None
+            self.status_icon = None
+            self.sessions = []
+            self.icon = None
+            self.menu_open = False
+            self.dialog_open = False
+            self.signature = None
+            self.detail_items = {}
+
+        def setup_tray(self):
+            if indicator_mod is not None and theme_dir:
+                self.indicator = indicator_mod.Indicator.new(
+                    APP_ID, ICON_NAMES["idle"],
+                    indicator_mod.IndicatorCategory.APPLICATION_STATUS)
+                self.indicator.set_icon_theme_path(theme_dir)
+                self.indicator.set_status(indicator_mod.IndicatorStatus.ACTIVE)
+                self.indicator.set_title(APP_NAME)
+                self.indicator.set_menu(self.menu)
+                log(f"using {indicator_kind}")
+            else:
+                self.status_icon = Gtk.StatusIcon()
+                self.status_icon.set_title(APP_NAME)
+                self.status_icon.connect("popup-menu", self._popup)
+                self.status_icon.connect("activate", self._activate)
+                self.status_icon.set_visible(True)
+                log("using Gtk.StatusIcon")
+            self.menu.connect("show", self._menu_shown)
+            self.menu.connect("hide", self._menu_hidden)
+
+        def _popup(self, icon, button, t):
+            self.refresh()
+            self.menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, t)
+
+        def _activate(self, icon):
+            self.refresh()
+            self.menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, 0,
+                            Gtk.get_current_event_time())
+
+        def _menu_shown(self, *_):
+            self.menu_open = True
+            self.refresh()
+
+        def _menu_hidden(self, *_):
+            self.menu_open = False
+
+        def set_icon(self, kind, tooltip, count):
+            if self.indicator is not None:
+                if kind != self.icon:
+                    self.indicator.set_icon_full(ICON_NAMES[kind], tooltip)
+                try:
+                    self.indicator.set_label(str(count) if count else "", "88")
+                except Exception:  # noqa: BLE001
+                    pass
+            elif self.status_icon is not None:
+                if kind != self.icon and theme_dir:
+                    self.status_icon.set_from_file(os.path.join(theme_dir, ICON_NAMES[kind] + ".svg"))
+                self.status_icon.set_tooltip_text(tooltip)
+            self.icon = kind
+
+        # ---- menu ----
+        def rebuild_menu(self):
+            for c in self.menu.get_children():
+                self.menu.remove(c)
+            self.detail_items = {}
+            head = Gtk.MenuItem(label=summary_text(self.sessions))
+            head.set_sensitive(False)
+            self.menu.append(head)
+            for s in self.sessions:
+                self.menu.append(Gtk.SeparatorMenuItem())
+                title = Gtk.MenuItem(label=session_title(s))
+                sub = Gtk.Menu()
+                title.set_submenu(sub)
+                items = []
+                for line in session_details(s):
+                    it = Gtk.MenuItem(label=line)
+                    it.set_sensitive(False)
+                    sub.append(it)
+                    items.append(it)
+                sid_item = Gtk.MenuItem(label=f"ID: {s.sid}")
+                sid_item.set_sensitive(False)
+                sub.append(sid_item)
+                if ALLOW_TERMINATE and s.own:
+                    sub.append(Gtk.SeparatorMenuItem())
+                    term = Gtk.MenuItem(label="Terminate session…")
+                    term.connect("activate", self._confirm_terminate, s.sid)
+                    sub.append(term)
+                self.menu.append(title)
+                self.detail_items[s.sid] = (title, items)
+            self.menu.append(Gtk.SeparatorMenuItem())
+            ref = Gtk.MenuItem(label="Refresh now")
+            ref.connect("activate", lambda *_: self.refresh())
+            self.menu.append(ref)
+            quit_item = Gtk.MenuItem(label="Quit X2Go Tray")
+            quit_item.connect("activate", lambda *_: Gtk.main_quit())
+            self.menu.append(quit_item)
+            self.menu.show_all()
+
+        def update_labels(self):
+            for s in self.sessions:
+                if s.sid not in self.detail_items:
+                    continue
+                title, items = self.detail_items[s.sid]
+                title.set_label(session_title(s))
+                for it, line in zip(items, session_details(s)):
+                    it.set_label(line)
+
+        def _confirm_terminate(self, _item, sid):
+            s = next((x for x in self.sessions if x.sid == sid), None)
+            if s is None or not s.own:
+                return
+            self.dialog_open = True
+            dlg = Gtk.MessageDialog(
+                transient_for=None, modal=True, message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.NONE,
+                text=f"Terminate your X2Go session on display :{s.display}?")
+            dlg.format_secondary_text(
+                "This closes all programs running in that session, and unsaved work "
+                f"there will be lost.\n\nSession: {sid}")
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            btn = dlg.add_button("Terminate", Gtk.ResponseType.OK)
+            btn.get_style_context().add_class("destructive-action")
+            dlg.set_default_response(Gtk.ResponseType.CANCEL)
+            dlg.set_keep_above(True)
+            resp = dlg.run()
+            dlg.destroy()
+            self.dialog_open = False
+            if resp == Gtk.ResponseType.OK:
+                # Re-scan so the PIDs are current before acting.
+                fresh = next((x for x in mon.scan() if x.sid == sid), None)
+                if fresh is None:
+                    ok, msg = False, "That session is no longer running."
+                else:
+                    ok, msg = terminate_own_session(fresh)
+                if not ok:
+                    err = Gtk.MessageDialog(modal=True, message_type=Gtk.MessageType.ERROR,
+                                            buttons=Gtk.ButtonsType.OK,
+                                            text="Could not terminate the session")
+                    err.format_secondary_text(msg)
+                    err.run()
+                    err.destroy()
+                GLib.timeout_add(800, lambda: (self.refresh(), False)[1])
+
+        def refresh(self):
+            try:
+                self.sessions = mon.scan()
+            except Exception as exc:  # noqa: BLE001
+                log(f"scan failed: {exc!r}")
+                return True
+            sig = tuple((s.sid, s.own) for s in self.sessions)
+            if sig != self.signature and not self.dialog_open:
+                self.signature = sig
+                self.rebuild_menu()
+            else:
+                self.update_labels()
+            n = len(self.sessions)
+            tip = summary_text(self.sessions)
+            self.set_icon(overall_icon(self.sessions), tip, n)
+            return True
+
+    view = View()
+    view.setup_tray()
+    # Prime CPU counters, then take the first real sample shortly after.
+    mon.scan()
+    view.rebuild_menu()
+    GLib.timeout_add(1000, lambda: (view.refresh(), False)[1])
+    GLib.timeout_add(int(max(1.0, REFRESH_SECONDS) * 1000), view.refresh)
+    Gtk.main()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--status" in args:
+        print_status()
+        return 0
+    if "--help" in args or "-h" in args:
+        print(f"usage: {APP_ID} [--status] [--version]\n\n"
+              "System tray monitor for X2Go sessions on this server.\n"
+              "  --status   print the session list and resource usage, then exit\n\n"
+              "Environment:\n"
+              "  X2GO_TRAY_REFRESH=SECONDS          refresh interval (default 3)\n"
+              "  X2GO_TRAY_ALLOW_TERMINATE=0        hide the Terminate action\n"
+              "  X2GO_TRAY_ALLOW_IN_SESSION=1       allow running inside an X2Go session")
+        return 0
+    if "--version" in args:
+        print(f"{APP_ID} {VERSION}")
+        return 0
+
+    # Never start inside an X2Go session: the tray belongs on the physical desktop.
+    if os.environ.get("X2GO_SESSION") and os.environ.get("X2GO_TRAY_ALLOW_IN_SESSION") != "1":
+        log("running inside an X2Go session; not starting")
+        return 0
+
+    lock = acquire_lock()
+    if lock is None:
+        log("already running; exiting")
+        return 0
+    run_gtk()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

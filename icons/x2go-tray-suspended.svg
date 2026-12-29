@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>x2go-tray suspended sessions</title>
+  <rect x="4" y="8" width="56" height="38" rx="5" fill="#2f3b4c" stroke="#d7dee8" stroke-width="3"/>
+  <rect x="10" y="14" width="44" height="26" rx="2" fill="#8a6d1f"/>
+  <path d="M22 22h20M22 30h14" stroke="#ffffff" stroke-opacity="0.85" stroke-width="3" stroke-linecap="round"/>
+  <rect x="27" y="46" width="10" height="7" fill="#d7dee8"/>
+  <rect x="18" y="52" width="28" height="5" rx="2" fill="#d7dee8"/>
+  <circle cx="51" cy="46" r="10" fill="#f5a623" stroke="#1b1b1b" stroke-width="2.5"/>
+</svg>
